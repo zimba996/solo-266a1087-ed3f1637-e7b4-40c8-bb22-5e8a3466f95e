@@ -31,6 +31,7 @@ import re
 import sqlite3
 
 from .csvio import parse_upload
+from . import drill as drill_mod
 from .errors import (
     AlreadyInitializedError,
     BatchRejected,
@@ -38,6 +39,14 @@ from .errors import (
     NotInitializedError,
     NotFoundError,
     ValidationError,
+)
+from .rules import (
+    BOOK,
+    INSERT_TICKET,
+    REVERSE,
+    UPDATE_REVISION,
+    UPDATE_TICKET,
+    evaluate_batch,
 )
 from .storage import read_tx, write_tx
 from .utils import InputError, next_month, now_iso, parse_month
@@ -232,23 +241,8 @@ def upload_batch(
                 )
 
         seen: dict[str, int] = {}
-        duplicates: list[dict] = []
         for row in rows:
-            if row["ticket_no"] in seen:
-                duplicates.append(
-                    {
-                        "line": row["line"],
-                        "ticket_no": row["ticket_no"],
-                        "message": (
-                            f"单号 {row['ticket_no']} 在同一批次中重复"
-                            f"（首次出现在第 {seen[row['ticket_no']]} 行）"
-                        ),
-                    }
-                )
-            else:
-                seen[row["ticket_no"]] = row["line"]
-        if duplicates:
-            raise BatchRejected("批次内单号重复，整批退回", duplicates)
+            seen.setdefault(row["ticket_no"], row["line"])
 
         existing = {}
         ticket_numbers = list(seen)
@@ -263,10 +257,15 @@ def upload_batch(
             ):
                 existing[record["ticket_no"]] = record
 
-        errors: list[dict] = []
-        new_count = 0
-        corrected_count = 0
-        noop_count = 0
+        # All row-level rules live in the shared engine, so a drill run and
+        # a formal upload of the same CSVs reach identical verdicts.  The
+        # evaluation is pure: until it succeeds nothing has been written.
+        verdict = evaluate_batch(rows, existing, pending)
+        actions = verdict["actions"]
+        counts = verdict["counts"]
+        new_count = counts["new"]
+        corrected_count = counts["corrected"]
+        noop_count = counts["noop"]
 
         # The batch row exists from the start so every booking can point at
         # it directly; counts are filled in before commit.
@@ -281,23 +280,9 @@ def upload_batch(
         )
         batch_id = int(batch_cursor.lastrowid)
 
-        for row in rows:
-            collection_month = row["collection_month"]
-            if collection_month > pending:
-                errors.append(
-                    {
-                        "line": row["line"],
-                        "ticket_no": row["ticket_no"],
-                        "message": (
-                            f"清运月 {collection_month} 晚于当前待封月 {pending}，"
-                            "不能提前入账"
-                        ),
-                    }
-                )
-                continue
-
-            record = existing.get(row["ticket_no"])
-            if record is None:
+        for action in actions:
+            kind = action["kind"]
+            if kind == INSERT_TICKET:
                 conn.execute(
                     """
                     INSERT INTO tickets (ticket_no, collection_month,
@@ -306,121 +291,63 @@ def upload_batch(
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        row["ticket_no"],
-                        collection_month,
-                        row["revision"],
-                        row["street"],
-                        row["grams"],
+                        action["ticket_no"],
+                        action["collection_month"],
+                        action["revision"],
+                        action["street"],
+                        action["grams"],
                         stamp,
                         stamp,
                     ),
                 )
-                _insert_booking(
-                    conn,
-                    batch_id=batch_id,
-                    row=row,
-                    target_month=pending,
-                    street=row["street"],
-                    grams=row["grams"],
-                    kind="book",
-                    stamp=stamp,
-                )
-                new_count += 1
-                continue
-
-            if record["collection_month"] != collection_month:
-                errors.append(
-                    {
-                        "line": row["line"],
-                        "ticket_no": row["ticket_no"],
-                        "message": (
-                            f"单号 {row['ticket_no']} 的清运月固定为 "
-                            f"{record['collection_month']}，不能改为 {collection_month}"
-                        ),
-                    }
-                )
-                continue
-
-            current_revision = int(record["current_revision"])
-            if row["revision"] < current_revision:
-                # An older version is superseded; keep the current values.
-                noop_count += 1
-                continue
-            if row["revision"] == current_revision:
-                if (
-                    row["street"] == record["street"]
-                    and row["grams"] == int(record["weight_grams"])
-                ):
-                    noop_count += 1
-                else:
-                    errors.append(
-                        {
-                            "line": row["line"],
-                            "ticket_no": row["ticket_no"],
-                            "message": (
-                                f"单号 {row['ticket_no']} 提交的修订号 "
-                                f"{current_revision} 已是当前版本，但街道或净重与已入账"
-                                "内容不一致，整批退回"
-                            ),
-                        }
-                    )
-                continue
-
-            # A genuinely newer revision.
-            if (
-                row["street"] == record["street"]
-                and row["grams"] == int(record["weight_grams"])
-            ):
+            elif kind == UPDATE_REVISION:
                 conn.execute(
                     "UPDATE tickets SET current_revision = ?, updated_at = ? "
                     "WHERE ticket_no = ?",
-                    (row["revision"], stamp, row["ticket_no"]),
+                    (action["revision"], stamp, action["ticket_no"]),
                 )
-                noop_count += 1
-                continue
-
-            _insert_booking(
-                conn,
-                batch_id=batch_id,
-                row=row,
-                target_month=pending,
-                street=record["street"],
-                grams=-int(record["weight_grams"]),
-                kind="reverse",
-                stamp=stamp,
-                revision=current_revision,
-            )
-            _insert_booking(
-                conn,
-                batch_id=batch_id,
-                row=row,
-                target_month=pending,
-                street=row["street"],
-                grams=row["grams"],
-                kind="book",
-                stamp=stamp,
-            )
-            conn.execute(
-                """
-                UPDATE tickets
-                   SET current_revision = ?, street = ?, weight_grams = ?,
-                       updated_at = ?
-                 WHERE ticket_no = ?
-                """,
-                (
-                    row["revision"],
-                    row["street"],
-                    row["grams"],
-                    stamp,
-                    row["ticket_no"],
-                ),
-            )
-            corrected_count += 1
-
-        if errors:
-            # Nothing has been committed: the transaction is rolled back by
-            # write_tx, preserving every ticket and every bottom table.
-            raise BatchRejected("批次校验未通过，整批退回，未写入任何数据", errors)
+            elif kind == UPDATE_TICKET:
+                conn.execute(
+                    """
+                    UPDATE tickets
+                       SET current_revision = ?, street = ?, weight_grams = ?,
+                           updated_at = ?
+                     WHERE ticket_no = ?
+                    """,
+                    (
+                        action["revision"],
+                        action["street"],
+                        action["grams"],
+                        stamp,
+                        action["ticket_no"],
+                    ),
+                )
+            elif kind == BOOK:
+                _insert_booking(
+                    conn,
+                    batch_id=batch_id,
+                    ticket_no=action["ticket_no"],
+                    revision=action["revision"],
+                    collection_month=action["collection_month"],
+                    target_month=pending,
+                    street=action["street"],
+                    grams=action["grams"],
+                    kind="book",
+                    stamp=stamp,
+                )
+            elif kind == REVERSE:
+                _insert_booking(
+                    conn,
+                    batch_id=batch_id,
+                    ticket_no=action["ticket_no"],
+                    revision=action["old_revision"],
+                    collection_month=action["collection_month"],
+                    target_month=pending,
+                    street=action["street"],
+                    grams=action["grams"],
+                    kind="reverse",
+                    stamp=stamp,
+                )
 
         conn.execute(
             """
@@ -454,13 +381,14 @@ def _insert_booking(
     conn: sqlite3.Connection,
     *,
     batch_id: int | None,
-    row: dict,
+    ticket_no: str,
+    revision: int,
+    collection_month: str,
     target_month: str,
     street: str,
     grams: int,
     kind: str,
     stamp: str,
-    revision: int | None = None,
 ) -> None:
     conn.execute(
         """
@@ -470,16 +398,169 @@ def _insert_booking(
         """,
         (
             batch_id,
-            row["ticket_no"],
-            row["revision"] if revision is None else revision,
+            ticket_no,
+            revision,
             target_month,
-            row["collection_month"],
+            collection_month,
             street,
             grams,
             kind,
             stamp,
         ),
     )
+
+
+# -------------------------------------------------------------------- drill
+
+
+DRILL_MAX_FILES = 5
+_DRILL_DETAIL_LIMIT = 100
+
+
+def run_drill(db_path: str, files: list[tuple[str, bytes]]) -> dict:
+    """Run an ordered, fully in-memory intake rehearsal.
+
+    ``files`` is the already-ordered list of ``(filename, raw_bytes)``.
+    The formal database is opened for one consistent read only: it provides
+    the starting pending month, the current values of every ticket the CSVs
+    mention and the pending month's per-street bottom-table aggregates.
+    Nothing is ever written back, so concurrent formal uploads and seals
+    keep working and the drill's accounting stays anchored to the month that
+    was pending when the drill started.
+    """
+
+    if not files:
+        raise ValidationError("请至少选择一份 CSV 再开始演练")
+    if len(files) > DRILL_MAX_FILES:
+        raise ValidationError(f"一次演练最多选择 {DRILL_MAX_FILES} 份 CSV")
+
+    # Parse every file first: a file that is not a valid batch is itself a
+    # rejected drill batch, and the ticket snapshot must cover all files.
+    parsed_batches: list[dict] = []
+    ticket_numbers: list[str] = []
+    for index, (filename, data) in enumerate(files, start=1):
+        entry = {"index": index, "filename": _safe_filename(filename)}
+        try:
+            rows = parse_upload(data, filename)
+        except ValidationError as exc:
+            entry.update(
+                {
+                    "status": "rejected",
+                    "error": exc.message,
+                    "code": exc.code,
+                    "details": list(exc.details),
+                    "rows": [],
+                }
+            )
+            parsed_batches.append(entry)
+            continue
+        entry["rows"] = rows
+        for row in rows:
+            ticket_numbers.append(row["ticket_no"])
+        parsed_batches.append(entry)
+
+    with read_tx(db_path) as conn:
+        state = _require_state(conn)
+        pending = state["current_pending_month"]
+        baseline_rows = _table_rows(conn, pending)
+
+        existing: dict[str, dict] = {}
+        unique_numbers = list(dict.fromkeys(ticket_numbers))
+        for start in range(0, len(unique_numbers), 500):
+            chunk = unique_numbers[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for record in conn.execute(
+                f"SELECT * FROM tickets WHERE ticket_no IN ({placeholders})",
+                chunk,
+            ):
+                existing[record["ticket_no"]] = {
+                    "ticket_no": record["ticket_no"],
+                    "collection_month": record["collection_month"],
+                    "current_revision": int(record["current_revision"]),
+                    "street": record["street"],
+                    "weight_grams": int(record["weight_grams"]),
+                }
+
+    # Everything below is pure memory work against copies of the snapshot.
+    sim_tickets = dict(existing)
+    sim_streets = drill_mod.make_street_table(baseline_rows)
+    baseline_table = drill_mod.render_street_table(sim_streets, pending)
+
+    results: list[dict] = []
+    accepted = 0
+    rejected = 0
+    for entry in parsed_batches:
+        result = {
+            "index": entry["index"],
+            "filename": entry["filename"],
+            "row_count": len(entry["rows"]),
+        }
+        if entry.get("status") == "rejected":
+            result.update(
+                {
+                    "status": "rejected",
+                    "error": entry["error"],
+                    "code": entry["code"],
+                    "details": entry["details"][:_DRILL_DETAIL_LIMIT],
+                    "detail_count": len(entry["details"]),
+                    "details_truncated": len(entry["details"])
+                    > _DRILL_DETAIL_LIMIT,
+                }
+            )
+            rejected += 1
+            results.append(result)
+            continue
+
+        try:
+            counts = drill_mod.run_batch(
+                entry["rows"], sim_tickets, sim_streets, pending
+            )
+        except BatchRejected as exc:
+            # run_batch evaluates before it mutates, so every trial change
+            # of this batch is withdrawn and the next batch starts from the
+            # state left by the last accepted one.
+            result.update(
+                {
+                    "status": "rejected",
+                    "error": exc.message,
+                    "code": exc.code,
+                    "details": exc.details[:_DRILL_DETAIL_LIMIT],
+                    "detail_count": len(exc.details),
+                    "details_truncated": len(exc.details) > _DRILL_DETAIL_LIMIT,
+                    "summary": {
+                        "rows": len(entry["rows"]),
+                        "new": 0,
+                        "corrected": 0,
+                        "noop": 0,
+                    },
+                }
+            )
+            rejected += 1
+        else:
+            result.update(
+                {
+                    "status": "accepted",
+                    "summary": {
+                        "rows": len(entry["rows"]),
+                        "new": counts["new"],
+                        "corrected": counts["corrected"],
+                        "noop": counts["noop"],
+                    },
+                }
+            )
+            accepted += 1
+        results.append(result)
+
+    final_table = drill_mod.render_street_table(sim_streets, pending)
+    return {
+        "pending_month": pending,
+        "accepted_count": accepted,
+        "rejected_count": rejected,
+        "batch_count": len(results),
+        "results": results,
+        "baseline_table": baseline_table,
+        "final_table": final_table,
+    }
 
 
 # -------------------------------------------------------------------- seal

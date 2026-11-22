@@ -91,6 +91,12 @@
     </form>
     <div id="upload-result" class="result" hidden></div>
 
+    <p class="drill-entry">
+      不确定几份 CSV 该先收哪份？
+      <a href="{{ url_for('drill_page') }}">进入入仓演练 →</a>
+      <small>最多 5 份原格式 CSV 排好顺序逐批试入，不写正式账。</small>
+    </p>
+
     <h2 class="spaced">已封月份</h2>
     {% if state.sealed_months %}
     <ul class="month-list">

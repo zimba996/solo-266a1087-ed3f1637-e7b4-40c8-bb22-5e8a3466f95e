@@ -22,6 +22,7 @@
       {% if state.sealed_months %}
       <span class="pill muted">已封 {{ state.sealed_months|length }} 个月</span>
       {% endif %}
+      <a class="pill navlink" href="{{ url_for('drill_page') }}">入仓演练</a>
     </nav>
     {% endif %}
   </header>

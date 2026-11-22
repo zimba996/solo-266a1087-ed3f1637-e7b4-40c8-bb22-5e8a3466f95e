@@ -29,7 +29,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
-        MAX_CONTENT_LENGTH=9 * 1024 * 1024,
+        # A drill may carry up to five 8 MB CSVs in one request.
+        MAX_CONTENT_LENGTH=45 * 1024 * 1024,
     )
     if test_config:
         app.config.update(test_config)
@@ -82,7 +83,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.errorhandler(413)
     def handle_413(exc):
-        message = "上传文件超过 8 MB 上限，请拆分后分批上传"
+        message = "上传内容超过 45 MB 上限（单份 CSV 8 MB、演练最多 5 份），请拆分后重试"
         if wants_json():
             return jsonify({"ok": False, "error": message, "code": "too_large"}), 413
         return _error_page(db_path, message, [], 413)
@@ -128,6 +129,35 @@ def create_app(test_config: dict | None = None) -> Flask:
             upload_file.read(),
             target_month=request.form.get("target_month") or None,
         )
+        return jsonify({"ok": True, **result})
+
+    @app.get("/drill")
+    def drill_page():
+        state = service.state_view(db_path)
+        if not state["initialized"]:
+            return render_template("setup.html", state=state)
+        return render_template(
+            "drill.html",
+            state=state,
+            current_month=state["current_pending_month"],
+            max_files=service.DRILL_MAX_FILES,
+        )
+
+    @app.post("/api/drill")
+    def api_drill():
+        check_csrf()
+        uploads = [
+            item for item in request.files.getlist("files") if item.filename
+        ]
+        if not uploads:
+            raise ValidationError("请至少选择一份 CSV 再开始演练")
+        if len(uploads) > service.DRILL_MAX_FILES:
+            raise ValidationError(
+                f"一次演练最多选择 {service.DRILL_MAX_FILES} 份 CSV"
+            )
+        # The multipart field order is the clerk's chosen intake order.
+        files = [(item.filename, item.read()) for item in uploads]
+        result = service.run_drill(db_path, files)
         return jsonify({"ok": True, **result})
 
     @app.post("/seal")

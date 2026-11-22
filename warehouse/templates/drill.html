@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}入仓演练 · 环卫入仓台账{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>入仓演练（试算，不写正式账）</h1>
+  <p class="lede">
+    选择最多 {{ max_files }} 份原始地磅 CSV，排好试入顺序后逐批按现行规则试算。
+    演练开始时从正式账取当前待封月、所涉单据的当前值与底表汇总；试入成功的结果
+    供后续批次使用，某批退回则撤回这批的全部试算改动再试下一批。演练期间正式收单、
+    封存照常进行，本次结果始终按起始待封月 <b>{{ current_month }}</b> 核算，
+    试入的批次、单据与分录均不进入正式账。
+  </p>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>1. 选择 CSV 并排定试入顺序</h2>
+    <span class="pill">最多 {{ max_files }} 份 · 原格式上传</span>
+  </div>
+  <form id="drill-form" class="drill-form">
+    <label class="field">
+      <span>CSV 文件（可一次多选，也可分次添加）</span>
+      <input id="drill-picker" type="file" accept=".csv,text/csv" multiple>
+      <small>列：单号、清运月、街道、净重（千克）、修订号；编码与分隔符规则同正式上传。</small>
+    </label>
+
+    <div class="drill-order" id="drill-order" hidden>
+      <div class="drill-order-head">
+        <span>试入顺序（用上移/下移调整，先试第 1 份）</span>
+        <button class="btn ghost mini-btn" type="button" id="drill-clear">清空</button>
+      </div>
+      <ol class="drill-list" id="drill-list"></ol>
+    </div>
+
+    <div class="drill-actions">
+      <button class="btn primary" type="submit" id="drill-submit" disabled>
+        开始逐批试入
+      </button>
+      <span class="muted small" id="drill-count">尚未选择文件</span>
+    </div>
+  </form>
+  <div id="drill-result" class="result" hidden></div>
+</section>
+
+<section class="panel" id="drill-output" hidden>
+  <div class="panel-head">
+    <div>
+      <h2>2. 逐批试入结果</h2>
+      <p class="sub" id="drill-meta"></p>
+    </div>
+  </div>
+  <div id="drill-batches" class="drill-batches"></div>
+
+  <h2 class="spaced">3. 试算后底表（按起始待封月 <span id="drill-month-label"></span>）</h2>
+  <p class="sub" id="drill-baseline-note"></p>
+  <div class="table-wrap">
+    <table class="ledger" id="drill-table">
+      <thead>
+        <tr>
+          <th scope="col">街道</th>
+          <th scope="col" class="num">试算当月净重<span>kg</span></th>
+          <th scope="col" class="num">试算旧月调整<span>kg</span></th>
+          <th scope="col" class="num">试算合计<span>kg</span></th>
+          <th scope="col" class="num">正式账合计<span>kg · 起始快照</span></th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+      <tfoot></tfoot>
+    </table>
+  </div>
+  <p class="empty small">
+    本表仅为内存试算结果；正式账的单据、批次、分录与封存快照均未改动。
+  </p>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='drill.js') }}" defer></script>
+{% endblock %}
